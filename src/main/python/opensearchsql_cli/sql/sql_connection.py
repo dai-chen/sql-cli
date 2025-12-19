@@ -6,10 +6,12 @@ Handles connection to SQL library and OpenSearch Cluster configuration.
 
 from py4j.java_gateway import JavaGateway, GatewayParameters
 import sys
+import json
 from rich.console import Console
 from .sql_library_manager import sql_library_manager
 from .verify_cluster import VerifyCluster
 from .sql_version import sql_version
+from .unified_executor import UnifiedQueryExecutor
 from ..config.config import config_manager
 
 # Create a console instance for rich formatting
@@ -45,6 +47,10 @@ class SqlConnection:
         self.cluster_version = None
         self.url = None
         self.client = None
+        
+        # Unified query executor for PPL queries
+        self.unified_executor = None
+        self.use_unified_api = True  # Flag to enable/disable unified API
 
     def verify_opensearch_connection(
         self, host_port=None, username_password=None, ignore_ssl=False, aws_auth=False
@@ -194,12 +200,47 @@ class SqlConnection:
             self.error_message = (
                 "Failed to initialize SQL library" if not result else None
             )
+            
+            # Initialize unified query executor for PPL queries if enabled
+            if result and self.use_unified_api:
+                self._initialize_unified_executor()
+            
             return result
 
         except Exception as e:
             self.error_message = f"Unable to initialize SQL library: {str(e)}"
             self.opensearch_connected = False
             return False
+    
+    def _initialize_unified_executor(self):
+        """
+        Initialize the unified query executor for PPL queries.
+        This is called internally after successful OpenSearch connection.
+        """
+        try:
+            self.unified_executor = UnifiedQueryExecutor(
+                host=self.host,
+                port=self.port_num,
+                protocol=self.protocol,
+                username=self.username,
+                password=self.password,
+                gateway_port=self.gateway_port
+            )
+            # Initialize the executor
+            if not self.unified_executor.initialize():
+                console.print(
+                    f"[yellow]Warning: Failed to initialize unified query executor: {self.unified_executor.error_message}[/yellow]"
+                )
+                console.print("[yellow]Falling back to legacy PPL execution[/yellow]")
+                self.unified_executor = None
+            else:
+                console.print("[green]Unified query API initialized successfully[/green]")
+        except Exception as e:
+            console.print(
+                f"[yellow]Warning: Could not initialize unified query executor: {str(e)}[/yellow]"
+            )
+            console.print("[yellow]Falling back to legacy PPL execution[/yellow]")
+            self.unified_executor = None
 
     def connect(self):
         """
@@ -253,10 +294,84 @@ class SqlConnection:
             )
             return "Error: Not connected to OpenSearch Cluster"
 
+        # Use unified query executor for PPL queries (non-explain only)
+        if is_ppl and not is_explain and self.unified_executor:
+            try:
+                results = self.unified_executor.execute_ppl(query)
+                if results is not None:
+                    # Convert results to the expected format
+                    return self._format_unified_results(results, format)
+                else:
+                    # Fall back to legacy execution if unified executor fails
+                    console.print("[yellow]Falling back to legacy PPL execution[/yellow]")
+            except Exception as e:
+                console.print(
+                    f"[yellow]Warning: Unified executor failed: {str(e)}[/yellow]"
+                )
+                console.print("[yellow]Falling back to legacy PPL execution[/yellow]")
+
+        # Use legacy execution for SQL queries, explain queries, or if unified executor is not available
         query_service = self.sql_lib.entry_point
         # queryExecution inside of Gateway.java
         result = query_service.queryExecution(query, is_ppl, is_explain, format)
         return result
+    
+    def _format_unified_results(self, results, format):
+        """
+        Format results from unified query executor to match expected CLI format.
+        
+        Args:
+            results: List of dictionaries from unified executor
+            format: Output format (json, table, csv)
+            
+        Returns:
+            Formatted result string
+        """
+        if format.lower() == "json":
+            # Convert to JSON format matching the legacy output structure
+            # Legacy format has a "datarows" array with column values
+            if not results:
+                return json.dumps({"schema": [], "datarows": [], "total": 0, "size": 0})
+            
+            # Extract schema from first row
+            schema = []
+            if results:
+                for key in results[0].keys():
+                    schema.append({"name": key, "type": "keyword"})
+            
+            # Convert rows to arrays of values
+            datarows = []
+            for row in results:
+                datarows.append(list(row.values()))
+            
+            output = {
+                "schema": schema,
+                "datarows": datarows,
+                "total": len(results),
+                "size": len(results)
+            }
+            return json.dumps(output)
+        
+        elif format.lower() == "csv":
+            # Convert to CSV format
+            if not results:
+                return ""
+            
+            # Header row
+            headers = list(results[0].keys())
+            csv_lines = [",".join(headers)]
+            
+            # Data rows
+            for row in results:
+                values = [str(row.get(h, "")) for h in headers]
+                csv_lines.append(",".join(values))
+            
+            return "\n".join(csv_lines)
+        
+        else:
+            # For table format, return JSON and let the formatter handle it
+            # The table formatter expects JSON format
+            return self._format_unified_results(results, "json")
 
 
 # Create a global connection instance

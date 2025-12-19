@@ -20,6 +20,7 @@ application {
 }
 
 repositories {
+    mavenLocal()
     mavenCentral()
     maven {
         url "https://ci.opensearch.org/ci/dbc/snapshots/maven/"
@@ -39,6 +40,7 @@ ext {
 dependencies {
     // SQL deps
     implementation files('submodule/datasources-3.1.0.0-SNAPSHOT.jar')
+    implementation "org.opensearch.query:unified-query-api:${project.ext.sqlPluginVersion}.0-SNAPSHOT"
     implementation "org.opensearch.query:unified-query-common:${project.ext.sqlPluginVersion}.0-SNAPSHOT"
     implementation "org.opensearch.query:unified-query-core:${project.ext.sqlPluginVersion}.0-SNAPSHOT"
     implementation "org.opensearch.query:unified-query-opensearch:${project.ext.sqlPluginVersion}.0-SNAPSHOT"
